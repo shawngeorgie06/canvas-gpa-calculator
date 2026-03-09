@@ -6,7 +6,10 @@
 // Helper: Check if a term is a real semester (Fall/Spring/Summer/Winter + Year)
 function isRealSemester(name) {
   if (!name) return false;
-  return /^(Fall|Spring|Summer|Winter)\s+\d{4}/i.test(name);
+  // Flexible check: must contain a season and a 4-digit year, or a 2-digit year with a quote
+  const hasSeason = /(Fall|Spring|Summer|Winter)/i.test(name);
+  const hasYear = /(\d{4}|'\d{2})/.test(name);
+  return hasSeason && hasYear;
 }
 
 // Grading Scale Presets
@@ -307,10 +310,38 @@ function updateScalePreview() {
 
 /**
  * Get grade points for a letter grade using current scale
+ * Falls back to mapping Canvas letter grades to nearest scale equivalent
  */
 function getGradePoints(letterGrade) {
   if (!letterGrade || letterGrade === 'N/A') return null;
-  return currentGradingScale.points[letterGrade] ?? null;
+
+  // Direct match in current scale
+  const direct = currentGradingScale.points[letterGrade];
+  if (direct !== undefined) return direct;
+
+  // Canvas may return grades not in the current scale (e.g. A- when using NJIT scale)
+  // Map to nearest equivalent
+  const canvasToNearestMap = {
+    'A+': 'A',
+    'A-': 'A',    // NJIT has no A-, map to A (closest available)
+    'B-': 'B',    // NJIT has no B-, map to B
+    'C-': 'C',    // NJIT has no C-, map to C
+    'D+': 'D',
+    'D-': 'D',
+  };
+
+  const mapped = canvasToNearestMap[letterGrade];
+  if (mapped && currentGradingScale.points[mapped] !== undefined) {
+    return currentGradingScale.points[mapped];
+  }
+
+  // Last resort: try base letter (strip +/-)
+  const baseLetter = letterGrade.charAt(0);
+  if (currentGradingScale.points[baseLetter] !== undefined) {
+    return currentGradingScale.points[baseLetter];
+  }
+
+  return null;
 }
 
 /**
@@ -620,14 +651,30 @@ async function loadCoursesData() {
           letterGrade = course.letterGrade;
           gradePoints = getGradePoints(letterGrade);
           gradeSource = 'canvas';
+
+          // If Canvas letter grade doesn't map to our scale, try from percentage
+          if (gradePoints == null && course.currentGrade != null) {
+            const gradeInfo = GradingScaleDetector.getGradeInfo(course.currentGrade, gradingScale);
+            letterGrade = gradeInfo.letterGrade;
+            gradePoints = getGradePoints(letterGrade);
+            gradeSource = 'calculated';
+            console.log(`[GPA Calc] Canvas grade "${course.letterGrade}" unmapped, recalculated from ${course.currentGrade}% → ${letterGrade}`);
+          }
         }
         // Fall back to calculating from percentage
-        else {
+        else if (course.currentGrade != null) {
           const gradeInfo = GradingScaleDetector.getGradeInfo(course.currentGrade, gradingScale);
           letterGrade = gradeInfo.letterGrade;
           // Use selected grading scale for GPA points
           gradePoints = getGradePoints(letterGrade);
           gradeSource = 'calculated';
+        }
+        // No grade data at all
+        else {
+          letterGrade = null;
+          gradePoints = null;
+          gradeSource = 'calculated';
+          console.log(`[GPA Calc] No grade data for course: ${course.name}`);
         }
 
         return {
@@ -673,6 +720,9 @@ async function loadCoursesData() {
     state.allCourses = allCourses;
     await Storage.setCourses(processedCourses); // Only save Canvas courses
 
+    // Clear stale semester credit overrides - credits should always come from courses
+    await Storage.remove('semesterCreditOverrides');
+
     // Extract and populate semesters
     extractSemesters();
     populateSemesterDropdowns();
@@ -697,11 +747,42 @@ async function loadCoursesData() {
 
 /**
  * Estimate credit hours from course (fallback)
+ * Tries to extract from course code, otherwise defaults to 3
  */
 function estimateCreditHours(course) {
-  // Try to parse from course code (e.g., "CS 114" often = 4 credits)
-  // This is a fallback - ideally user sets credits manually
-  return 3; // Default to 3 credits
+  // 1. Check direct fields from API
+  if (course.credits) return course.credits;
+  if (course.credit_hours) return course.credit_hours;
+  if (course.course_credits) return course.course_credits;
+
+  // 2. Check enrollment data for computed credits
+  if (course.enrollments && course.enrollments[0]) {
+    const enrollment = course.enrollments[0];
+    if (enrollment.computed_credit_hours) return enrollment.computed_credit_hours;
+  }
+
+  // 3. Try to parse from course code or name
+  // Patterns like "(3.0)", "3cr", "3 credits", "3 units"
+  const name = course.name || course.course_code || '';
+  const creditPatterns = [
+    /\(([\d.]+)\s*(?:cr|credits|units)?\)/i, // "(3.0)" or "(3.0cr)"
+    /\b([\d.]+)\s*(?:cr|credits|units)\b/i,   // "3cr" or "3 credits"
+    /Credits:\s*([\d.]+)/i                   // "Credits: 3"
+  ];
+
+  for (const pattern of creditPatterns) {
+    const match = name.match(pattern);
+    if (match) {
+      const val = parseFloat(match[1]);
+      if (val > 0 && val <= 6) {
+        console.log(`[GPA Calc] Extracted ${val} credits for ${name} from name`);
+        return val;
+      }
+    }
+  }
+
+  // Default fallback
+  return 3;
 }
 
 /**
@@ -719,12 +800,25 @@ function normalizeSemesterName(term) {
   let normalized = termStr.trim();
 
   // Standardize format: "Fall 2024", "Spring 2025", etc.
-  const match = normalized.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
-  if (match) {
-    const season = match[1].charAt(0).toUpperCase() + match[1].slice(1).toLowerCase();
-    let year = parseInt(match[2]);
-    if (year < 100) year += 2000;
-    normalized = `${season} ${year}`;
+  // Handles "Fall 2024", "Fall '24", "2024 Fall", "24 Fall"
+  let season, year;
+
+  const seasonYearMatch = normalized.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
+  const yearSeasonMatch = normalized.match(/(\d{2,4})\s*(Spring|Summer|Fall|Winter)/i);
+
+  if (seasonYearMatch) {
+    season = seasonYearMatch[1];
+    year = seasonYearMatch[2];
+  } else if (yearSeasonMatch) {
+    year = yearSeasonMatch[1];
+    season = yearSeasonMatch[2];
+  }
+
+  if (season && year) {
+    const seasonTitle = season.charAt(0).toUpperCase() + season.slice(1).toLowerCase();
+    let yearNum = parseInt(year);
+    if (yearNum < 100) yearNum += 2000;
+    normalized = `${seasonTitle} ${yearNum}`;
   }
 
   return normalized;
@@ -796,19 +890,25 @@ function getSemesterSortKey(termName) {
  * Populate semester dropdown menus
  */
 function populateSemesterDropdowns() {
-  // Show upcoming semesters with indicator
+  // Show semester labels with status indicators
   const options = state.semesters.map(sem => {
-    const isUpcoming = state.upcomingSemesters && state.upcomingSemesters.includes(sem);
-    return `<option value="${sem}">${sem}${isUpcoming ? ' (upcoming)' : ''}</option>`;
+    const isFuture = state.upcomingSemesters && state.upcomingSemesters.includes(sem);
+    const inProgress = isInProgressSemester(sem);
+    let label = sem;
+    if (isFuture) label += ' (upcoming)';
+    else if (inProgress) label += ' (in progress)';
+    return `<option value="${sem}">${label}</option>`;
   }).join('');
 
-  elements.semesterSelect.innerHTML = options;
-  elements.courseSemesterSelect.innerHTML = options;
+  const allOption = '<option value="all">All Semesters</option>';
+  elements.semesterSelect.innerHTML = allOption + options;
+  elements.courseSemesterSelect.innerHTML = allOption + options;
 
-  // Auto-select most recent COMPLETED semester (not upcoming)
-  if (!state.selectedSemester || state.selectedSemester === 'all' || !state.semesters.includes(state.selectedSemester)) {
-    const completedSemesters = state.semesters.filter(s => !state.upcomingSemesters?.includes(s));
-    state.selectedSemester = completedSemesters[0] || state.semesters[0] || '';
+  // Auto-select the current in-progress semester, otherwise most recent completed
+  if (!state.selectedSemester) {
+    const inProgressSemester = state.semesters.find(s => isInProgressSemester(s));
+    const completedSemesters = state.semesters.filter(s => !state.upcomingSemesters?.includes(s) && !isInProgressSemester(s));
+    state.selectedSemester = inProgressSemester || completedSemesters[0] || state.semesters[0] || 'all';
   }
 
   elements.semesterSelect.value = state.selectedSemester;
@@ -819,9 +919,13 @@ function populateSemesterDropdowns() {
  * Filter courses by selected semester
  */
 function filterCoursesBySemester() {
-  state.courses = state.allCourses.filter(course =>
-    course.term === state.selectedSemester
-  );
+  if (state.selectedSemester === 'all') {
+    state.courses = [...state.allCourses];
+  } else {
+    state.courses = state.allCourses.filter(course =>
+      course.term === state.selectedSemester
+    );
+  }
 
   // Update displays
   updateGPADisplay();
@@ -840,25 +944,22 @@ async function updateGPADisplay() {
   const semesterResult = GPACalculator.calculateSemesterGPA(includedSemesterCourses);
   state.semesterGPA = semesterResult;
 
-  // Check for GPA and credit overrides for this semester
+  // Check for GPA override for this semester
   const { semesterGPAOverrides = {} } = await Storage.get('semesterGPAOverrides');
-  const { semesterCreditOverrides = {} } = await Storage.get('semesterCreditOverrides');
   const semesterKey = state.selectedSemester || 'all';
   const gpaOverride = semesterGPAOverrides[semesterKey];
-  const creditOverride = semesterCreditOverrides[semesterKey];
 
-  // Use overrides if set, otherwise use calculated
-  const displayCredits = creditOverride != null ? creditOverride : (semesterResult.totalCredits || 0);
+  // Always use calculated credits from actual courses - never use stale overrides
+  const displayCredits = semesterResult.totalCredits || 0;
   const effectiveGPA = gpaOverride != null ? gpaOverride : semesterResult.gpa;
 
   const gpaHasOverride = gpaOverride != null;
-  const creditsHasOverride = creditOverride != null;
 
   if (elements.semesterGPA) {
     elements.semesterGPA.textContent = GPACalculator.formatGPA(effectiveGPA) + (gpaHasOverride ? ' ✓' : '');
   }
   if (elements.semesterCreditsDisplay) {
-    elements.semesterCreditsDisplay.innerHTML = `${displayCredits} credits ${creditsHasOverride ? '(edited)' : ''} ✏️`;
+    elements.semesterCreditsDisplay.innerHTML = `${displayCredits} credits ✏️`;
   }
 
   // Calculate cumulative GPA = Average of each semester's GPA
@@ -870,46 +971,63 @@ async function updateGPADisplay() {
   const upcomingSemesters = state.semesters.filter(sem => isFutureSemester(sem));
   excludedSemesters = [...new Set([...excludedSemesters, ...upcomingSemesters])];
 
-  // Get all completed courses (only real semesters, exclude future and individually excluded)
+  // Get all courses that should count toward cumulative GPA
+  // Only include real semesters, exclude future ones (unless overridden), and apply manual exclusions
   const completedCourses = state.allCourses.filter(c =>
     c.term &&
     isRealSemester(c.term) &&
     !excludedSemesters.includes(c.term) &&
     !c.excludedFromGPA &&
-    !isFutureSemester(c.term)
+    (!isFutureSemester(c.term) || c.gradeSource === 'manual' || c.gradeSource === 'custom')
   );
 
-  // Group by semester and calculate each semester's GPA
-  const semesterGPAs = {};
-  const semesterCredits = {};
-
-  for (const course of completedCourses) {
-    const sem = course.term || 'Unknown';
-    if (!semesterGPAs[sem]) {
-      semesterGPAs[sem] = { totalQP: 0, totalCr: 0 };
-    }
-    if (course.gradePoints != null && course.credits) {
-      semesterGPAs[sem].totalQP += course.gradePoints * course.credits;
-      semesterGPAs[sem].totalCr += course.credits;
-    }
-  }
-
-  // Calculate GPA for each semester
-  const semesterGPAList = [];
+  let totalQP = 0;
   let totalCredits = 0;
+  const semesterGPAList = [];
+  const semesterGroups = {};
 
-  for (const [sem, data] of Object.entries(semesterGPAs)) {
-    if (data.totalCr > 0) {
-      const semGPA = data.totalQP / data.totalCr;
-      semesterGPAList.push({ semester: sem, gpa: semGPA, credits: data.totalCr });
-      totalCredits += data.totalCr;
+  // Group by semester for the breakdown display
+  for (const course of completedCourses) {
+    if (course.gradePoints != null && course.credits != null && course.letterGrade !== 'N/A') {
+      const qp = course.gradePoints * course.credits;
+      const term = course.term || 'Unknown';
+
+      totalQP += qp;
+      totalCredits += course.credits;
+
+      if (!semesterGroups[term]) {
+        semesterGroups[term] = { qp: 0, cr: 0 };
+      }
+      semesterGroups[term].qp += qp;
+      semesterGroups[term].cr += course.credits;
     }
   }
 
-  // Cumulative GPA = average of semester GPAs
-  const calculatedCumulativeGPA = semesterGPAList.length > 0
-    ? semesterGPAList.reduce((sum, s) => sum + s.gpa, 0) / semesterGPAList.length
-    : null;
+  // Build the list for the UI breakdown
+  for (const [term, data] of Object.entries(semesterGroups)) {
+    if (data.cr > 0) {
+      semesterGPAList.push({
+        semester: term,
+        gpa: data.qp / data.cr,
+        credits: data.cr
+      });
+    }
+  }
+
+  // Sort breakdown list by term
+  semesterGPAList.sort((a, b) => getSemesterSortKey(b.semester) - getSemesterSortKey(a.semester));
+
+  // Add previous GPA if set
+  const { gpa: prevGPA, credits: prevCredits } = await Storage.getPreviousGPA();
+  let cumulativeQP = totalQP;
+  let cumulativeCredits = totalCredits;
+
+  if (prevGPA != null && prevCredits > 0) {
+    cumulativeQP += (prevGPA * prevCredits);
+    cumulativeCredits += prevCredits;
+  }
+
+  const calculatedCumulativeGPA = cumulativeCredits > 0 ? cumulativeQP / cumulativeCredits : null;
 
   state.cumulativeGPA = {
     cumulativeGPA: calculatedCumulativeGPA,
@@ -1001,22 +1119,19 @@ async function updateCoursesGPADisplay() {
   const includedCourses = state.courses.filter(c => !c.excludedFromGPA);
   const semesterResult = GPACalculator.calculateSemesterGPA(includedCourses);
 
-  // Check for GPA and credit overrides for this semester
+  // Check for GPA override for this semester
   const { semesterGPAOverrides = {} } = await Storage.get('semesterGPAOverrides');
-  const { semesterCreditOverrides = {} } = await Storage.get('semesterCreditOverrides');
   const semesterKey = state.selectedSemester || 'all';
   const gpaOverride = semesterGPAOverrides[semesterKey];
-  const creditOverride = semesterCreditOverrides[semesterKey];
 
-  // Use overrides if set, otherwise use calculated
-  const displayCredits = creditOverride != null ? creditOverride : (semesterResult.totalCredits || 0);
+  // Always use calculated credits from actual courses
+  const displayCredits = semesterResult.totalCredits || 0;
   const effectiveGPA = gpaOverride != null ? gpaOverride : semesterResult.gpa;
 
   const gpaHasOverride = gpaOverride != null;
-  const creditsHasOverride = creditOverride != null;
 
   elements.coursesGpaValue.textContent = GPACalculator.formatGPA(effectiveGPA) + (gpaHasOverride ? ' ✓' : '');
-  elements.coursesCreditsValue.innerHTML = `${displayCredits} cr ${creditsHasOverride ? '(edited)' : ''} ✏️`;
+  elements.coursesCreditsValue.innerHTML = `${displayCredits} cr ✏️`;
   elements.coursesCreditsValue.classList.add('clickable');
 
   // Show calculation breakdown
@@ -1117,39 +1232,54 @@ async function editCumulativeGPA() {
 
 /**
  * Edit semester credits
+ * Shows per-course credit breakdown and lets user edit individual course credits
  */
 async function editSemesterCredits() {
   const semesterKey = state.selectedSemester || 'all';
-  const { semesterCreditOverrides = {} } = await Storage.get('semesterCreditOverrides');
-  const currentOverride = semesterCreditOverrides[semesterKey];
+  const courses = state.courses.filter(c => !c.excludedFromGPA);
   const calculatedCredits = state.semesterGPA?.totalCredits || 0;
 
+  // Build per-course breakdown string
+  const breakdown = courses.map(c =>
+    `  ${c.code || c.name}: ${c.credits} cr`
+  ).join('\n');
+
   const input = prompt(
-    `Edit Credits for ${semesterKey === 'all' ? 'All Semesters' : semesterKey}\n\n` +
-    `Calculated from courses: ${calculatedCredits} credits\n` +
-    `Current override: ${currentOverride != null ? currentOverride : 'None'}\n\n` +
-    `Enter new total credits (or leave empty to use calculated):`,
-    currentOverride != null ? currentOverride : calculatedCredits
+    `Credits for ${semesterKey === 'all' ? 'All Semesters' : semesterKey}: ${calculatedCredits}\n\n` +
+    `Per-course breakdown:\n${breakdown}\n\n` +
+    `To fix credits, edit each course individually.\n` +
+    `Or enter a comma-separated list of credits in the same order as above to bulk-update:`,
+    courses.map(c => c.credits).join(', ')
   );
 
   if (input === null) return; // Cancelled
 
-  if (input.trim() === '') {
-    // Remove override
-    delete semesterCreditOverrides[semesterKey];
-  } else {
-    const newCredits = parseInt(input);
-    if (isNaN(newCredits) || newCredits < 0) {
-      alert('Please enter a valid number');
-      return;
-    }
-    semesterCreditOverrides[semesterKey] = newCredits;
+  const values = input.split(',').map(v => parseInt(v.trim()));
+  if (values.length !== courses.length || values.some(v => isNaN(v) || v < 0 || v > 12)) {
+    alert(`Please enter exactly ${courses.length} valid credit values (0-12), separated by commas.`);
+    return;
   }
 
-  await Storage.set({ semesterCreditOverrides });
+  // Update each course's credits via customCourseData
+  const { customCourseData = {} } = await Storage.get('customCourseData');
+  for (let i = 0; i < courses.length; i++) {
+    const course = courses[i];
+    customCourseData[course.id] = {
+      ...customCourseData[course.id],
+      credits: values[i]
+    };
+    // Also update in-memory
+    course.credits = values[i];
+    // Update in allCourses too
+    const allIdx = state.allCourses.findIndex(c => c.id === course.id);
+    if (allIdx !== -1) state.allCourses[allIdx].credits = values[i];
+  }
+
+  await Storage.set({ customCourseData });
   updateGPADisplay();
   updateCoursesGPADisplay();
-  showStatus('success', 'Credits updated');
+  renderCoursesList();
+  showStatus('success', 'Course credits updated');
 }
 
 /**
@@ -1259,61 +1389,97 @@ async function manageExcludedSemesters() {
 }
 
 /**
- * Check if a semester is NOT YET COMPLETED (in progress or future)
- * Returns true if the semester hasn't finished yet
+ * Check if a semester has NOT STARTED yet (truly future)
+ * Returns true only if the semester hasn't begun yet
+ * In-progress semesters (started but not ended) return false
  */
 function isFutureSemester(termName) {
   if (!termName) return false;
 
   const now = new Date();
   const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth(); // 0-11 (Jan=0, Dec=11)
+  const currentMonth = now.getMonth() + 1; // 1-12
 
-  // Try various patterns: "Spring 2026", "Spring '26", "Spring2026", etc.
-  const match = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
-  if (!match) {
-    console.log('[GPA Calc] Could not parse semester:', termName);
-    return false;
+  // Handles "Fall 2024", "Fall '24", "2024 Fall", "24 Fall"
+  let season, year;
+
+  const seasonYearMatch = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
+  const yearSeasonMatch = termName.match(/(\d{2,4})\s*(Spring|Summer|Fall|Winter)/i);
+
+  if (seasonYearMatch) {
+    season = seasonYearMatch[1];
+    year = seasonYearMatch[2];
+  } else if (yearSeasonMatch) {
+    year = yearSeasonMatch[1];
+    season = yearSeasonMatch[2];
   }
+
+  if (!season || !year) return false;
+
+  let yearNum = parseInt(year);
+  if (yearNum < 100) yearNum += 2000;
+
+  const seasonLower = season.toLowerCase();
+
+  // Semester START months (when classes begin)
+  const seasonStartMonth = {
+    winter: 1,   // Winter starts ~January
+    spring: 1,   // Spring starts ~January
+    summer: 5,   // Summer starts ~May/June
+    fall: 8      // Fall starts ~August/September
+  };
+
+  const semesterStartMonth = seasonStartMonth[seasonLower] ?? 1;
+
+  // Future year = truly upcoming
+  if (yearNum > currentYear) return true;
+
+  // Same year but semester hasn't started yet = truly upcoming
+  if (yearNum === currentYear && semesterStartMonth > currentMonth) return true;
+
+  return false;
+}
+
+/**
+ * Check if a semester is currently in progress (started but not ended)
+ * Used for labeling purposes in the UI
+ */
+function isInProgressSemester(termName) {
+  if (!termName) return false;
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1; // 1-12
+
+  const match = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
+  if (!match) return false;
 
   let year = parseInt(match[2]);
   if (year < 100) year += 2000;
 
   const season = match[1].toLowerCase();
 
-  // Semester END months (when grades are finalized)
-  // A semester is "not completed" if we haven't passed its end month
+  const seasonStartMonth = {
+    winter: 1, spring: 1, summer: 5, fall: 8
+  };
   const seasonEndMonth = {
-    winter: 1,   // Winter ends ~February
-    spring: 5,   // Spring ends ~May/June
-    summer: 8,   // Summer ends ~August
-    fall: 12     // Fall ends ~December (use 12 so Dec of same year counts as completed)
+    winter: 2, spring: 5, summer: 8, fall: 12
   };
 
-  const semesterEndMonth = seasonEndMonth[season] ?? 12;
+  const startMonth = seasonStartMonth[season] ?? 1;
+  const endMonth = seasonEndMonth[season] ?? 12;
 
-  console.log(`[GPA Calc] Checking ${termName}: year=${year}, season=${season}, endMonth=${semesterEndMonth}, currentYear=${currentYear}, currentMonth=${currentMonth + 1}`);
-
-  // If semester year is greater than current year, it's future
-  if (year > currentYear) {
-    console.log(`[GPA Calc] ${termName} is NOT COMPLETED (future year)`);
+  // In progress if same year, and current month is between start and end
+  if (year === currentYear && currentMonth >= startMonth && currentMonth <= endMonth) {
     return true;
   }
 
-  // If same year, check if semester hasn't ended yet
-  // currentMonth is 0-indexed, so January = 0
-  if (year === currentYear && semesterEndMonth > (currentMonth + 1)) {
-    console.log(`[GPA Calc] ${termName} is NOT COMPLETED (in progress)`);
-    return true;
-  }
-
-  console.log(`[GPA Calc] ${termName} is COMPLETED`);
   return false;
 }
 
 /**
- * Auto-exclude upcoming/in-progress semesters
- * Only completed semesters should count toward cumulative GPA
+ * Auto-exclude truly future semesters (not yet started)
+ * In-progress semesters with grades are included in calculations
  */
 async function autoExcludeUpcomingSemesters() {
   // Find all upcoming/in-progress semesters
@@ -1380,14 +1546,14 @@ async function renderCoursesList() {
     // Only show percentage if it makes sense (matches letter grade roughly)
     // Hide misleading percentages when teacher set a different final grade
     const showPercentage = course.calculatedGrade !== null &&
-                           course.gradeSource !== 'canvas' &&
-                           course.gradeSource !== 'custom' &&
-                           !isManual;
+      course.gradeSource !== 'canvas' &&
+      course.gradeSource !== 'custom' &&
+      !isManual;
 
     // Flag courses that might need review (no letter grade or calculated grade seems off)
     const needsReview = !course.letterGrade ||
-                        (course.gradeSource === 'calculated' && course.calculatedGrade !== null &&
-                         (course.calculatedGrade < 50 || course.calculatedGrade > 100));
+      (course.gradeSource === 'calculated' && course.calculatedGrade !== null &&
+        (course.calculatedGrade < 50 || course.calculatedGrade > 100));
 
     const isExcludedFromGPA = course.excludedFromGPA;
 
@@ -1405,12 +1571,12 @@ async function renderCoursesList() {
         ${needsReview ? '<div class="review-warning">⚠️ Grade may be incorrect - click Edit to fix</div>' : ''}
         <div class="course-source">
           ${isManual
-            ? '<span class="custom-badge">📝 Transcript</span>'
-            : course.gradeSource === 'custom'
-              ? '<span class="custom-badge">✏️ Edited</span>'
-              : course.gradeSource === 'canvas'
-                ? '<span class="transcript-badge">📋 Canvas Grade</span>'
-                : '<span class="calculated-badge">🔢 Calculated</span>'}
+        ? '<span class="custom-badge">📝 Transcript</span>'
+        : course.gradeSource === 'custom'
+          ? '<span class="custom-badge">✏️ Edited</span>'
+          : course.gradeSource === 'canvas'
+            ? '<span class="transcript-badge">📋 Canvas Grade</span>'
+            : '<span class="calculated-badge">🔢 Calculated</span>'}
           <button class="edit-grade-btn" data-course-id="${course.id}">Edit</button>
           <button class="exclude-course-btn ${course.excludedFromGPA ? 'excluded' : ''}" data-course-id="${course.id}">${course.excludedFromGPA ? 'Include' : 'Exclude'}</button>
           ${isManual ? `<button class="delete-course-btn" data-course-id="${course.id}">Delete</button>` : ''}
@@ -1670,7 +1836,8 @@ function renderCourseImpact() {
     return;
   }
 
-  const isUpcomingOrInProgress = isFutureSemester(state.selectedSemester);
+  const isFuture = isFutureSemester(state.selectedSemester);
+  const inProgress = isInProgressSemester(state.selectedSemester);
 
   // Check if courses have grades
   const coursesWithGrades = state.courses.filter(c =>
@@ -1679,14 +1846,14 @@ function renderCourseImpact() {
     c.gradePoints != null
   );
 
-  // Upcoming semester (future, no grades yet)
-  if (isUpcomingOrInProgress && coursesWithGrades.length === 0) {
+  // Truly future semester (hasn't started, no grades yet)
+  if (isFuture && coursesWithGrades.length === 0) {
     elements.courseImpactList.innerHTML = '<p class="placeholder">No grades yet for this semester</p>';
     return;
   }
 
-  // Completed semester (past) - no longer can improve grades
-  if (!isUpcomingOrInProgress) {
+  // Completed semester (past, not in progress) - no longer can improve grades
+  if (!isFuture && !inProgress) {
     elements.courseImpactList.innerHTML = '<p class="placeholder">Semester complete - great work!</p>';
     return;
   }
@@ -1935,10 +2102,20 @@ async function saveConnection() {
  */
 async function testConnection() {
   const url = elements.canvasUrl.value.trim();
-  const token = elements.apiToken.value.trim();
+  let token = elements.apiToken.value.trim();
 
-  if (!url || !token || token.includes('•')) {
-    showTestResult('error', 'Please enter both URL and token');
+  if (!url) {
+    showTestResult('error', 'Please enter Canvas URL');
+    return;
+  }
+
+  // If token field is masked, use the saved token instead
+  if (token.includes('•') || !token) {
+    token = await Storage.getApiToken();
+  }
+
+  if (!token) {
+    showTestResult('error', 'Please enter your Canvas API token');
     return;
   }
 
