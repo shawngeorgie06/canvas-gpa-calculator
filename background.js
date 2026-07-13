@@ -162,12 +162,12 @@ async function refreshGradesInBackground() {
       type: 'DATA_REFRESHED',
       gradeChanges: gradeChanges,
       upcomingSemesters: semesterInfo.upcomingSemesters
-    }).catch(() => {});
+    }).catch(() => { });
 
     // Notify any open Canvas tabs
     const tabs = await chrome.tabs.query({ url: '*://*.instructure.com/*' });
     for (const tab of tabs) {
-      chrome.tabs.sendMessage(tab.id, { type: 'REFRESH_DATA' }).catch(() => {});
+      chrome.tabs.sendMessage(tab.id, { type: 'REFRESH_DATA' }).catch(() => { });
     }
 
     console.log('[Canvas GPA] Auto-sync completed:', {
@@ -230,36 +230,54 @@ async function autoDetectSemesters(courses) {
  */
 function isRealSemester(name) {
   if (!name) return false;
-  return /^(Fall|Spring|Summer|Winter)\s+\d{4}/i.test(name);
+  // Flexible check: must contain a season and a 4-digit year, or a 2-digit year with a quote
+  const hasSeason = /(Fall|Spring|Summer|Winter)/i.test(name);
+  const hasYear = /(\d{4}|'\d{2})/.test(name);
+  return hasSeason && hasYear;
 }
 
 /**
- * Check if a semester is upcoming/in-progress (not yet completed)
+ * Check if a semester has NOT STARTED yet (truly future)
+ * Returns true only if the semester hasn't begun yet
+ * In-progress semesters (started but not ended) return false
  */
 function isFutureSemester(termName, currentYear, currentMonth) {
-  const match = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
-  if (!match) return false;
+  // Handles "Fall 2024", "Fall '24", "2024 Fall", "24 Fall"
+  let season, year;
 
-  let year = parseInt(match[2]);
-  if (year < 100) year += 2000;
+  const seasonYearMatch = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
+  const yearSeasonMatch = termName.match(/(\d{2,4})\s*(Spring|Summer|Fall|Winter)/i);
 
-  const season = match[1].toLowerCase();
+  if (seasonYearMatch) {
+    season = seasonYearMatch[1];
+    year = seasonYearMatch[2];
+  } else if (yearSeasonMatch) {
+    year = yearSeasonMatch[1];
+    season = yearSeasonMatch[2];
+  }
 
-  // Semester END months (when grades are finalized)
-  const seasonEndMonth = {
-    winter: 2,   // Winter ends ~February
-    spring: 5,   // Spring ends ~May
-    summer: 8,   // Summer ends ~August
-    fall: 12     // Fall ends ~December
+  if (!season || !year) return false;
+
+  let yearNum = parseInt(year);
+  if (yearNum < 100) yearNum += 2000;
+
+  const seasonLower = season.toLowerCase();
+
+  // Semester START months (when classes begin)
+  const seasonStartMonth = {
+    winter: 1,   // Winter starts ~January
+    spring: 1,   // Spring starts ~January
+    summer: 5,   // Summer starts ~May/June
+    fall: 8      // Fall starts ~August/September
   };
 
-  const semesterEndMonth = seasonEndMonth[season] ?? 12;
+  const semesterStartMonth = seasonStartMonth[seasonLower] ?? 1;
 
-  // Future year = upcoming
-  if (year > currentYear) return true;
+  // Future year = truly upcoming
+  if (yearNum > currentYear) return true;
 
-  // Same year but semester hasn't ended yet = upcoming
-  if (year === currentYear && semesterEndMonth > currentMonth) return true;
+  // Same year but semester hasn't started yet = truly upcoming
+  if (yearNum === currentYear && semesterStartMonth > currentMonth) return true;
 
   return false;
 }
@@ -268,15 +286,26 @@ function isFutureSemester(termName, currentYear, currentMonth) {
  * Get sort key for semester ordering
  */
 function getSemesterSortKey(termName) {
-  const match = termName.match(/(Spring|Summer|Fall|Winter)\s*(\d{2,4})/i);
-  if (match) {
-    let year = parseInt(match[2]);
-    if (year < 100) year += 2000;
+  const seasonYearMatch = termName.match(/(Spring|Summer|Fall|Winter)\s*'?(\d{2,4})/i);
+  const yearSeasonMatch = termName.match(/(\d{2,4})\s*(Spring|Summer|Fall|Winter)/i);
+
+  let season, year;
+  if (seasonYearMatch) {
+    season = seasonYearMatch[1];
+    year = seasonYearMatch[2];
+  } else if (yearSeasonMatch) {
+    year = yearSeasonMatch[1];
+    season = yearSeasonMatch[2];
+  }
+
+  if (season && year) {
+    let yearNum = parseInt(year);
+    if (yearNum < 100) yearNum += 2000;
 
     const seasonOrder = { winter: 0, spring: 1, summer: 2, fall: 3 };
-    const seasonValue = seasonOrder[match[1].toLowerCase()] || 0;
+    const seasonValue = seasonOrder[season.toLowerCase()] || 0;
 
-    return year * 10 + seasonValue;
+    return yearNum * 10 + seasonValue;
   }
   return 0;
 }
@@ -309,9 +338,23 @@ function detectGradeChanges(oldCourses, newCourses) {
     const oldCourse = oldCourses.find(c => c.id === newCourse.id);
     if (!oldCourse) continue;
 
-    // Check for grade changes in enrollments
-    const oldGrade = oldCourse.enrollments?.[0]?.computed_current_score;
-    const newGrade = newCourse.enrollments?.[0]?.computed_current_score;
+    // Helper to get grade from course object
+    const getGrade = (course) => {
+      const en = course.enrollments;
+      if (!en || !Array.isArray(en)) return null;
+      // Use similar robust logic as in CanvasAPI
+      const best = en.find(e => e.grades && (e.grades.current_score != null || e.grades.final_score != null))
+        || en.find(e => e.type === 'StudentEnrollment')
+        || en[0];
+      const grades = best?.grades;
+      return grades?.final_score ?? grades?.computed_final_score ?? grades?.unposted_final_score
+        ?? grades?.current_score ?? grades?.computed_current_score ?? grades?.unposted_current_score
+        ?? (grades?.current_grading_period_scores?.current_score)
+        ?? null;
+    };
+
+    const oldGrade = getGrade(oldCourse);
+    const newGrade = getGrade(newCourse);
 
     if (oldGrade !== newGrade && newGrade != null) {
       changes.push({
@@ -547,7 +590,7 @@ async function calculateGPA() {
   let totalCredits = 0;
 
   for (const course of courses) {
-    if (course.gradePoints !== null && course.credits) {
+    if (course.gradePoints !== null && course.credits && course.letterGrade !== 'N/A') {
       totalQualityPoints += course.gradePoints * course.credits;
       totalCredits += course.credits;
     }

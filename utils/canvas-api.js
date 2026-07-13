@@ -93,10 +93,10 @@ const CanvasAPI = {
       return JSON.parse(text);
     } catch (error) {
       if (error.message.startsWith('UNAUTHORIZED') ||
-          error.message.startsWith('FORBIDDEN') ||
-          error.message.startsWith('NOT_FOUND') ||
-          error.message.startsWith('RATE_LIMITED') ||
-          error.message.startsWith('API_ERROR')) {
+        error.message.startsWith('FORBIDDEN') ||
+        error.message.startsWith('NOT_FOUND') ||
+        error.message.startsWith('RATE_LIMITED') ||
+        error.message.startsWith('API_ERROR')) {
         throw error;
       }
       throw new Error(`NETWORK_ERROR: Failed to connect to Canvas. ${error.message}`);
@@ -178,37 +178,49 @@ const CanvasAPI = {
   async getCourses() {
     // Fetch ALL courses - active, completed, and concluded
     const allCourses = [];
+    const include = [
+      'total_scores',
+      'term',
+      'concluded',
+      'total_students',
+      'course_credits',
+      'enrollments' // CRITICAL: Get enrollment data directly with courses
+    ];
 
-    // Get active courses
+    const includeParams = include.map(i => `include[]=${i}`).join('&');
+
+    // Get active/available courses
     try {
-      const active = await this.request(
-        '/api/v1/courses?include[]=total_scores&include[]=term&include[]=concluded&include[]=total_students&state[]=available&per_page=100'
+      const active = await this.getPaginated(
+        `/api/v1/courses?state[]=available&state[]=unpublished&per_page=100&${includeParams}`
       );
       if (active) allCourses.push(...active);
     } catch (e) { console.warn('Error fetching active courses:', e); }
 
     // Get completed/concluded courses
     try {
-      const completed = await this.request(
-        '/api/v1/courses?include[]=total_scores&include[]=term&include[]=concluded&state[]=completed&per_page=100'
+      const completed = await this.getPaginated(
+        `/api/v1/courses?state[]=completed&per_page=100&${includeParams}`
       );
       if (completed) allCourses.push(...completed);
     } catch (e) { console.warn('Error fetching completed courses:', e); }
-
-    // Get unpublished courses (teacher may have hidden)
-    try {
-      const unpublished = await this.request(
-        '/api/v1/courses?include[]=total_scores&include[]=term&state[]=unpublished&per_page=100'
-      );
-      if (unpublished) allCourses.push(...unpublished);
-    } catch (e) { console.warn('Error fetching unpublished courses:', e); }
 
     // Remove duplicates by course ID
     const uniqueCourses = [];
     const seenIds = new Set();
     for (const course of allCourses) {
-      if (!seenIds.has(course.id)) {
+      if (course && !seenIds.has(course.id)) {
         seenIds.add(course.id);
+        // Ensure the enrollment with grades is preferred if multiple exist
+        if (course.enrollments && course.enrollments.length > 1) {
+          course.enrollments.sort((a, b) => {
+            const aHasGrade = a.grades && (a.grades.current_score != null || a.grades.final_score != null);
+            const bHasGrade = b.grades && (b.grades.current_score != null || b.grades.final_score != null);
+            if (aHasGrade && !bHasGrade) return -1;
+            if (!aHasGrade && bHasGrade) return 1;
+            return 0;
+          });
+        }
         uniqueCourses.push(course);
       }
     }
@@ -394,8 +406,35 @@ const CanvasAPI = {
     const coursesWithGrades = await Promise.all(
       courses.map(async (course) => {
         try {
-          const enrollment = await this.getEnrollment(course.id);
-          const gradingStandard = await this.getActiveGradingStandard(course.id);
+          // Use parallel fetching for enrollment and grading standard
+          const [enrollmentResponse, gradingStandard] = await Promise.all([
+            this.getEnrollment(course.id).catch(() => null),
+            this.getActiveGradingStandard(course.id).catch(() => null)
+          ]);
+
+          // Find the best enrollment (the one with grades or a student enrollment)
+          // course.enrollments is already included from getCourses()
+          const allEnrollments = [];
+          if (course.enrollments) allEnrollments.push(...course.enrollments);
+          if (enrollmentResponse) {
+            const extraEnrollments = Array.isArray(enrollmentResponse) ? enrollmentResponse : [enrollmentResponse];
+            allEnrollments.push(...extraEnrollments);
+          }
+
+          // Deduplicate enrollments by ID if they have one
+          const uniqueEnrollments = [];
+          const seenEnrollmentIds = new Set();
+          for (const e of allEnrollments) {
+            if (e && (!e.id || !seenEnrollmentIds.has(e.id))) {
+              if (e.id) seenEnrollmentIds.add(e.id);
+              uniqueEnrollments.push(e);
+            }
+          }
+
+          // Pick the enrollment with the most complete grade data
+          const enrollment = uniqueEnrollments.find(e => e.grades && (e.grades.current_score != null || e.grades.final_score != null))
+            || uniqueEnrollments.find(e => e.type === 'StudentEnrollment')
+            || uniqueEnrollments[0];
 
           // Try multiple ways to get term name
           let termName = null;
@@ -406,7 +445,7 @@ const CanvasAPI = {
           }
 
           // Try to extract term from course name (e.g., "CS 101 - Fall 2024")
-          if (!termName) {
+          if (!termName && course.name) {
             const termMatch = course.name.match(/(Fall|Spring|Summer|Winter)\s*'?\d{2,4}/i);
             if (termMatch) {
               termName = termMatch[0];
@@ -415,22 +454,35 @@ const CanvasAPI = {
 
           // Use FINAL grade if available (for completed courses), otherwise current grade
           // This matches what appears on transcript
-          const finalScore = enrollment?.grades?.final_score;
-          const currentScore = enrollment?.grades?.current_score;
-          const finalLetterGrade = enrollment?.grades?.final_grade;
-          const currentLetterGrade = enrollment?.grades?.current_grade;
+          const grades = enrollment?.grades;
+
+          // Check standard scores, computed scores, and unposted scores (sometimes used when instructor hides grades)
+          const finalScore = grades?.final_score ?? grades?.computed_final_score ?? grades?.unposted_final_score ?? null;
+          const currentScore = grades?.current_score ?? grades?.computed_current_score ?? grades?.unposted_current_score ?? null;
+
+          // Also check for grading period scores if the main scores are null
+          let effectiveCurrentScore = currentScore;
+          if (effectiveCurrentScore == null && grades?.current_grading_period_scores) {
+            effectiveCurrentScore = grades.current_grading_period_scores.current_score
+              ?? grades.current_grading_period_scores.computed_current_score;
+          }
+
+          const finalLetterGrade = grades?.final_grade || grades?.computed_final_grade || null;
+          const currentLetterGrade = grades?.current_grade || grades?.computed_current_grade || null;
 
           // Prefer final grade (transcript grade) over current grade
-          const gradeScore = finalScore !== null ? finalScore : currentScore;
+          // Use != null to handle both null and undefined correctly
+          const gradeScore = finalScore != null ? finalScore : effectiveCurrentScore;
           const letterGrade = finalLetterGrade || currentLetterGrade;
 
-          console.log('[Canvas API] Course:', course.name, '| Final:', finalLetterGrade, '| Current:', currentLetterGrade);
+          console.log('[Canvas API] Course:', course.name, '| Final:', finalLetterGrade, '| Current:', currentLetterGrade, '| Score:', gradeScore);
 
           return {
             id: course.id,
             name: course.name,
             code: course.course_code,
             term: termName,
+            credits: course.credit_hours || course.course_credits || null, // Check course_credits field too
             currentGrade: gradeScore,
             finalGrade: finalScore,
             letterGrade: letterGrade, // This is the transcript grade
@@ -444,6 +496,7 @@ const CanvasAPI = {
             name: course.name,
             code: course.course_code,
             term: course.term?.name,
+            credits: course.credit_hours || null,
             currentGrade: null,
             error: error.message
           };

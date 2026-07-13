@@ -68,6 +68,16 @@ const GPACalculator = {
       let gradePoints = course.gradePoints;
       let letterGrade = course.letterGrade;
 
+      // Skip courses explicitly marked as N/A (no grade yet)
+      if (letterGrade === 'N/A' || letterGrade === 'NA') {
+        courseBreakdown.push({
+          ...course,
+          qualityPoints: null,
+          status: 'no_grade'
+        });
+        continue;
+      }
+
       // If no pre-calculated grade points, try to calculate from percentage
       if (gradePoints === null || gradePoints === undefined) {
         if (course.currentGrade !== null && course.currentGrade !== undefined) {
